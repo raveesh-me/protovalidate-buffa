@@ -170,6 +170,15 @@ pub enum CelType {
     /// Anything we don't statically know. Operations on `Dyn` typically force
     /// a fallback.
     Dyn,
+    /// A scalar whose type is only known at run time, held as
+    /// `protovalidate_buffa::cel::Value`: the element type of a mixed-type
+    /// list literal such as `[1, 'a']`. Supports CEL equality (`==`, `!=`,
+    /// `in`), `size()` on its list, and `unique()`.
+    Value,
+    /// `dyn(m)` of a message `m`: the message, type-erased. Selecting a
+    /// field it has reads the field; any other field is a CEL runtime
+    /// error (`no such field`), as `dyn` defers the check to run time.
+    DynOf(Box<Self>),
 }
 
 /// Schema info for a message-typed binding: ordered map from proto field
@@ -546,6 +555,7 @@ impl<'a> Compiler<'a> {
         if sel.test {
             return self.select_has(sel);
         }
+        self.dyn_scalar_select(&sel.operand, &sel.field)?;
         let operand = self.expr(&sel.operand)?;
         if let CelType::Message(schema) = &operand.ty {
             return select_message_field(&operand.tokens, schema.as_ref(), &sel.field);
@@ -556,6 +566,14 @@ impl<'a> Compiler<'a> {
                 .and_then(|s| s.get(fqn))
                 .ok_or_else(|| FallbackReason::new(format!("MessageRef({fqn}) not in index")))?;
             return select_message_field(&operand.tokens, &schema, &sel.field);
+        }
+        if let CelType::DynOf(inner) = &operand.ty {
+            let erased = Compiled {
+                tokens: operand.tokens.clone(),
+                ty: (**inner).clone(),
+                constant: None,
+            };
+            return self.select_existing_field(&erased, &sel.field);
         }
         if matches!(operand.ty, CelType::Dyn) {
             // `dyn(x).<field>` — type-erased access. cel-go semantics:
@@ -574,7 +592,23 @@ impl<'a> Compiler<'a> {
     }
 
     fn select_has(&mut self, sel: &SelectExpr) -> Result<Compiled, FallbackReason> {
+        self.dyn_scalar_select(&sel.operand, &sel.field)?;
         let operand = self.expr(&sel.operand)?;
+        if let CelType::DynOf(inner) = &operand.ty {
+            let erased = Compiled {
+                tokens: operand.tokens.clone(),
+                ty: (**inner).clone(),
+                constant: None,
+            };
+            let schema = self.schema_of(&erased)?;
+            if !schema.fields.iter().any(|e| e.proto_name == sel.field) {
+                return Err(FallbackReason::runtime_error(format!(
+                    "no such field: {}",
+                    sel.field
+                )));
+            }
+            return has_message_field(&erased.tokens, &schema, &sel.field);
+        }
         if let CelType::Message(schema) = &operand.ty {
             return has_message_field(&operand.tokens, schema.as_ref(), &sel.field);
         }
@@ -710,14 +744,33 @@ impl<'a> Compiler<'a> {
                 // result is therefore "would be a runtime error if the
                 // field doesn't exist".
                 let inner = args.into_iter().next().unwrap();
+                // A scalar keeps its type: its value, and so every CEL
+                // operation on it, is the same with or without `dyn`. A
+                // message is type-erased, so selecting a field it doesn't
+                // have is a runtime error rather than a compile error.
+                let ty = match inner.ty {
+                    ty @ (CelType::Message(_) | CelType::MessageRef(_)) => {
+                        CelType::DynOf(Box::new(ty))
+                    }
+                    ty => ty,
+                };
                 Ok(Compiled {
                     tokens: inner.tokens,
-                    ty: CelType::Dyn,
+                    ty,
                     constant: inner.constant,
                 })
             }
             "duration" if target.is_none() && args.len() == 1 => self.duration_ctor(&args[0]),
             "timestamp" if target.is_none() && args.len() == 1 => self.timestamp_ctor(&args[0]),
+            "type"
+                if target.is_none()
+                    && args.len() == 1
+                    && matches!(args[0].ty, CelType::Value | CelType::Dyn) =>
+            {
+                Err(FallbackReason::new(
+                    "type() of a value whose type is only known at run time",
+                ))
+            }
             "type" if target.is_none() && args.len() == 1 => {
                 // `type(x)` returns a CEL type value. We don't model the
                 // type kind in our type system, so fold to the static
@@ -778,6 +831,19 @@ impl<'a> Compiler<'a> {
             "isFinite" if target.is_some() && args.is_empty() => {
                 self.float_predicate("is_finite", target.as_ref().unwrap())
             }
+            // `x.isInf(sign)`: positive infinity for a positive sign,
+            // negative for a negative one, either for zero.
+            "isInf" if target.is_some() && args.len() == 1 => {
+                self.float_is_inf_sign(target.as_ref().unwrap(), &args[0])
+            }
+            // protovalidate's `list.unique()`: no two items equal under CEL
+            // equality.
+            "unique" if target.is_some() && args.is_empty() => {
+                self.list_unique(target.as_ref().unwrap())
+            }
+            // protovalidate's `getField(message, name)`: the field `name`,
+            // for names that aren't valid CEL identifiers.
+            "getField" if target.is_none() && args.len() == 2 => self.get_field(&args[0], &args[1]),
             // --- optional<T> methods ---
             // `.hasValue()` (no args), `.orValue(d)` (1 arg), `.value()`
             // (no args). All require an Optional-typed receiver.
@@ -1924,6 +1990,136 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// `dyn(x).<field>` (or `has(dyn(x).<field>)`) where `x` isn't a
+    /// message: CEL defers the check to run time, where it fails with
+    /// `no such field`.
+    fn dyn_scalar_select(&mut self, operand: &IdedExpr, field: &str) -> Result<(), FallbackReason> {
+        let Expr::Call(call) = &operand.expr else {
+            return Ok(());
+        };
+        if call.func_name != "dyn" || call.target.is_some() || call.args.len() != 1 {
+            return Ok(());
+        }
+        let inner = self.expr(&call.args[0])?;
+        if matches!(
+            inner.ty,
+            CelType::Message(_) | CelType::MessageRef(_) | CelType::DynOf(_) | CelType::Dyn
+        ) {
+            return Ok(());
+        }
+        Err(FallbackReason::runtime_error(format!(
+            "no such field: {field}"
+        )))
+    }
+
+    /// The schema of a message-typed value.
+    fn schema_of(&self, message: &Compiled) -> Result<MessageSchema, FallbackReason> {
+        match &message.ty {
+            CelType::Message(schema) => Ok(schema.as_ref().clone()),
+            CelType::MessageRef(fqn) => self
+                .schemas
+                .and_then(|s| s.get(fqn))
+                .ok_or_else(|| FallbackReason::new(format!("MessageRef({fqn}) not in index"))),
+            other => Err(FallbackReason::new(format!("{other:?} isn't a message"))),
+        }
+    }
+
+    /// `m.<field>` on a message `m`; a field `m` doesn't have is a CEL
+    /// runtime error (`no such field`).
+    fn select_existing_field(
+        &self,
+        message: &Compiled,
+        field: &str,
+    ) -> Result<Compiled, FallbackReason> {
+        let schema = match &message.ty {
+            CelType::Message(schema) => schema.as_ref().clone(),
+            CelType::MessageRef(fqn) => self
+                .schemas
+                .and_then(|s| s.get(fqn))
+                .ok_or_else(|| FallbackReason::new(format!("MessageRef({fqn}) not in index")))?,
+            other => {
+                return Err(FallbackReason::new(format!(
+                    "field selection on {other:?}.{field}"
+                )));
+            }
+        };
+        if !schema.fields.iter().any(|e| e.proto_name == field) {
+            return Err(FallbackReason::runtime_error(format!(
+                "no such field: {field}"
+            )));
+        }
+        select_message_field(&message.tokens, &schema, field)
+    }
+
+    /// `getField(message, 'name')`, with a literal name. A field the
+    /// message doesn't have is a CEL runtime error.
+    fn get_field(&self, message: &Compiled, name: &Compiled) -> Result<Compiled, FallbackReason> {
+        let Some(ConstValue::Str(field)) = &name.constant else {
+            return Err(FallbackReason::new(
+                "getField(): the field name must be a string literal",
+            ));
+        };
+        let message = match &message.ty {
+            CelType::DynOf(inner) => Compiled {
+                tokens: message.tokens.clone(),
+                ty: (**inner).clone(),
+                constant: None,
+            },
+            _ => message.clone(),
+        };
+        self.select_existing_field(&message, field)
+    }
+
+    /// `x.isInf(sign)`.
+    fn float_is_inf_sign(
+        &self,
+        target: &Compiled,
+        sign: &Compiled,
+    ) -> Result<Compiled, FallbackReason> {
+        if !matches!(sign.ty, CelType::Int) {
+            return Err(FallbackReason::new("isInf(sign): sign must be an int"));
+        }
+        let t = target.tokens.clone();
+        let value = if matches!(target.ty, CelType::Double) {
+            quote! { (#t) }
+        } else if target.ty.is_numeric() {
+            quote! { ((#t) as f64) }
+        } else {
+            return Err(FallbackReason::new("isInf on non-float"));
+        };
+        let s = &sign.tokens;
+        Ok(Compiled {
+            tokens: quote! {{
+                let __v: f64 = #value;
+                let __s: i64 = #s;
+                __v.is_infinite()
+                    && (__s == 0
+                        || (__s > 0 && __v.is_sign_positive())
+                        || (__s < 0 && __v.is_sign_negative()))
+            }},
+            ty: CelType::Bool,
+            constant: None,
+        })
+    }
+
+    /// `list.unique()` over scalar items, under CEL equality.
+    fn list_unique(&self, target: &Compiled) -> Result<Compiled, FallbackReason> {
+        let CelType::List(elem) = &target.ty else {
+            return Err(FallbackReason::new("unique() on a non-list"));
+        };
+        let item = format_ident!("__x");
+        let value = elem_to_value(elem, &quote! { #item })
+            .ok_or_else(|| FallbackReason::new(format!("unique() over {elem:?} items")))?;
+        let t = &target.tokens;
+        Ok(Compiled {
+            tokens: quote! {
+                ::protovalidate_buffa::cel::unique((#t).iter().map(|#item| #value))
+            },
+            ty: CelType::Bool,
+            constant: None,
+        })
+    }
+
     fn float_predicate(&self, method: &str, target: &Compiled) -> Result<Compiled, FallbackReason> {
         let t = target.tokens.clone();
         let m = format_ident!("{}", method);
@@ -2559,6 +2755,25 @@ impl<'a> Compiler<'a> {
             op::LESS_EQUALS => quote! { <= },
             _ => unreachable!(),
         };
+        // A runtime-typed value (an item of a mixed list) compares under
+        // CEL equality; it has no ordering.
+        if matches!(lhs.ty, CelType::Value) || matches!(rhs.ty, CelType::Value) {
+            let (Some(l), Some(r)) = (to_value(&lhs), to_value(&rhs)) else {
+                return Err(FallbackReason::new(
+                    "comparing a runtime-typed value with a non-scalar",
+                ));
+            };
+            let tokens = match name {
+                op::EQUALS => quote! { ((#l) == (#r)) },
+                op::NOT_EQUALS => quote! { ((#l) != (#r)) },
+                _ => return Err(FallbackReason::new("ordering a runtime-typed value")),
+            };
+            return Ok(Compiled {
+                tokens,
+                ty: CelType::Bool,
+                constant: None,
+            });
+        }
         let (lt, rt) = match (&lhs.ty, &rhs.ty) {
             (CelType::Str { .. }, CelType::Str { .. }) => {
                 (string_as_str(&lhs), string_as_str(&rhs))
@@ -3003,6 +3218,16 @@ impl<'a> Compiler<'a> {
                     constant: None,
                 })
             }
+            CelType::List(elem_ty) if matches!(elem_ty.as_ref(), CelType::Value) => {
+                let needle_v = to_value(&needle)
+                    .ok_or_else(|| FallbackReason::new("`in` a mixed list: non-scalar needle"))?;
+                let hay_t = hay.tokens;
+                Ok(Compiled {
+                    tokens: quote! { (#hay_t).iter().any(|__x| *__x == (#needle_v)) },
+                    ty: CelType::Bool,
+                    constant: None,
+                })
+            }
             CelType::List(elem_ty) => {
                 // Coerce needle to element type for numeric/string lists.
                 let needle_c = coerce(&needle, elem_ty)?;
@@ -3060,7 +3285,15 @@ impl<'a> Compiler<'a> {
                 elem_ty = promote_numeric(&elem_ty, &c.ty)?;
                 continue;
             }
-            return Err(FallbackReason::new("heterogeneous list literal"));
+            // Mixed types: hold each item as a runtime-typed value.
+            let values: Option<Vec<TokenStream>> = compiled.iter().map(to_value).collect();
+            let values = values
+                .ok_or_else(|| FallbackReason::new("heterogeneous list literal of non-scalars"))?;
+            return Ok(Compiled {
+                tokens: quote! { [ #( #values ),* ].as_slice() },
+                ty: CelType::List(Box::new(CelType::Value)),
+                constant: None,
+            });
         }
         let coerced: Vec<TokenStream> = compiled
             .iter()
@@ -4111,8 +4344,54 @@ const fn static_type_marker(ty: &CelType) -> &'static str {
         CelType::Duration => "google.protobuf.Duration",
         CelType::Timestamp => "google.protobuf.Timestamp",
         CelType::Null => "null_type",
-        CelType::Message(_) | CelType::MessageRef(_) | CelType::Dyn => "_unknown_",
+        CelType::Message(_)
+        | CelType::MessageRef(_)
+        | CelType::Dyn
+        | CelType::DynOf(_)
+        | CelType::Value => "_unknown_",
     }
+}
+
+/// A compiled scalar as a runtime `cel::Value`, or `None` for a type
+/// `Value` doesn't hold.
+fn to_value(c: &Compiled) -> Option<TokenStream> {
+    let t = &c.tokens;
+    let v = quote! { ::protovalidate_buffa::cel::Value };
+    Some(match &c.ty {
+        CelType::Int => quote! { #v::Int((#t) as i64) },
+        CelType::UInt => quote! { #v::UInt((#t) as u64) },
+        CelType::Double => quote! { #v::Double((#t) as f64) },
+        CelType::Bool => quote! { #v::Bool(#t) },
+        CelType::Str { .. } => {
+            quote! { #v::String(::std::string::ToString::to_string(::core::convert::AsRef::<str>::as_ref(&(#t)))) }
+        }
+        CelType::Bytes { .. } => {
+            quote! { #v::Bytes(::core::convert::AsRef::<[u8]>::as_ref(&(#t)).to_vec()) }
+        }
+        CelType::Null => quote! { #v::Null },
+        CelType::Value => quote! { ::core::clone::Clone::clone(&(#t)) },
+        _ => return None,
+    })
+}
+
+/// A list item `item` (a reference to an element of type `elem`) as a
+/// runtime `cel::Value`.
+fn elem_to_value(elem: &CelType, item: &TokenStream) -> Option<TokenStream> {
+    let v = quote! { ::protovalidate_buffa::cel::Value };
+    Some(match elem {
+        CelType::Int => quote! { #v::Int(*(#item) as i64) },
+        CelType::UInt => quote! { #v::UInt(*(#item) as u64) },
+        CelType::Double => quote! { #v::Double(*(#item) as f64) },
+        CelType::Bool => quote! { #v::Bool(*(#item)) },
+        CelType::Str { .. } => {
+            quote! { #v::String(::std::string::ToString::to_string(::core::convert::AsRef::<str>::as_ref(#item))) }
+        }
+        CelType::Bytes { .. } => {
+            quote! { #v::Bytes(::core::convert::AsRef::<[u8]>::as_ref(#item).to_vec()) }
+        }
+        CelType::Value => quote! { ::core::clone::Clone::clone(#item) },
+        _ => return None,
+    })
 }
 
 fn coerce(c: &Compiled, target: &CelType) -> Result<TokenStream, FallbackReason> {

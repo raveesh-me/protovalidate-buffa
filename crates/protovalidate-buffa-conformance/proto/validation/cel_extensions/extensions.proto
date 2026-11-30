@@ -1,0 +1,121 @@
+syntax = "proto3";
+
+package validation.cel_extensions;
+
+import "buf/validate/validate.proto";
+
+// `list.unique()` over each scalar type, under CEL equality.
+message UniqueScalars {
+  repeated int64 ints = 1 [(buf.validate.field).cel = {
+    id: "unique.ints"
+    expression: "this.unique()"
+  }];
+  repeated uint32 uints = 2 [(buf.validate.field).cel = {
+    id: "unique.uints"
+    expression: "this.unique()"
+  }];
+  repeated double doubles = 3 [(buf.validate.field).cel = {
+    id: "unique.doubles"
+    expression: "this.unique()"
+  }];
+  repeated bool bools = 4 [(buf.validate.field).cel = {
+    id: "unique.bools"
+    expression: "this.unique()"
+  }];
+  repeated string strings = 5 [(buf.validate.field).cel = {
+    id: "unique.strings"
+    expression: "this.unique()"
+  }];
+  repeated bytes blobs = 6 [(buf.validate.field).cel = {
+    id: "unique.blobs"
+    expression: "this.unique()"
+  }];
+}
+
+// `x.isInf(sign)`.
+message InfSign {
+  double positive = 1 [(buf.validate.field).cel = {
+    id: "inf.positive"
+    expression: "!this.isInf(1)"
+  }];
+  double negative = 2 [(buf.validate.field).cel = {
+    id: "inf.negative"
+    expression: "!this.isInf(-1)"
+  }];
+  double either = 3 [(buf.validate.field).cel = {
+    id: "inf.either"
+    expression: "!this.isInf(0)"
+  }];
+}
+
+// `getField(message, name)`.
+message GetField {
+  option (buf.validate.message).cel = {
+    id: "get_field"
+    expression: "getField(this, 'name') == '' || getField(this, 'name') == 'ok'"
+  };
+  option (buf.validate.message).cel = {
+    id: "get_field.dyn"
+    expression: "getField(dyn(this), 'count') <= 10"
+  };
+  string name = 1;
+  int64 count = 2;
+}
+
+// `getField` on a field the message doesn't have.
+message GetFieldMissing {
+  option (buf.validate.message).cel = {
+    id: "get_field.missing"
+    expression: "getField(this, 'nope') == 1"
+  };
+  string name = 1;
+}
+
+// `dyn()`: scalars keep their value; messages defer field checks to run time.
+message Dyn {
+  option (buf.validate.message).cel = {
+    id: "dyn.scalar"
+    expression: "dyn(this.count) == this.count && dyn(this.count) <= 10"
+  };
+  option (buf.validate.message).cel = {
+    id: "dyn.message_field"
+    expression: "dyn(this).name != 'bad'"
+  };
+  string name = 1;
+  int64 count = 2;
+}
+
+// `dyn(this).<field>` on a field the message doesn't have.
+message DynMissing {
+  option (buf.validate.message).cel = {
+    id: "dyn.missing"
+    expression: "dyn(this).nope == 1"
+  };
+  string name = 1;
+}
+
+// Mixed-type list literals.
+message MixedLists {
+  option (buf.validate.message).cel = {
+    id: "mixed.in"
+    expression: "this.count in [1, 'a', 2.5] || this.name in [1, 'a']"
+  };
+  option (buf.validate.message).cel = {
+    id: "mixed.size"
+    expression: "[1, 'a', true, b'x', null].size() == 5"
+  };
+  option (buf.validate.message).cel = {
+    id: "mixed.unique"
+    expression: "![1, 'a', 1.0].unique() && [1, 'a', '1'].unique()"
+  };
+  option (buf.validate.message).cel = {
+    id: "mixed.numeric_equality"
+    expression: "1u in [1, 'a'] && 2.0 in [2, 'b'] && !(3 in [3.5, 'c'])"
+  };
+  option (buf.validate.message).cel = {
+    id: "mixed.dyn_items"
+    expression: "[dyn(this.count), this.name].size() == 2"
+  };
+  string name = 1;
+  int64 count = 2;
+}

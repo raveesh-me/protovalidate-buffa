@@ -15,6 +15,9 @@
 //! ```
 
 mod temporal;
+mod value;
+
+pub use value::{Value, unique};
 
 #[cfg(feature = "tz")]
 pub use temporal::in_time_zone;
