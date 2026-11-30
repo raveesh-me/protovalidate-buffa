@@ -836,6 +836,7 @@ dependencies = [
  "cel",
  "prettyplease 0.3.0",
  "proc-macro2",
+ "protovalidate-buffa",
  "protovalidate-buffa-protos",
  "quote",
  "syn 3.0.10",

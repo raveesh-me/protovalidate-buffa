@@ -39,6 +39,7 @@ pub mod cel;
 mod error;
 #[cfg(feature = "protos")]
 mod error_proto;
+pub mod re2;
 pub mod rules;
 
 #[cfg(feature = "connect")]

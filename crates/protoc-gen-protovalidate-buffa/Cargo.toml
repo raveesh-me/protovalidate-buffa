@@ -39,6 +39,9 @@ buffa-types = "0.9.1"
 cel = { version = ">=0.13.0, <0.17", default-features = false }
 prettyplease = "0.3.0"
 proc-macro2 = "1.0.91"
+# Patterns are translated and compiled at code-generation time with the
+# same RE2 translation the runtime uses.
+protovalidate-buffa = { path = "../protovalidate-buffa", version = "0.8.0", default-features = false }
 protovalidate-buffa-protos = { path = "../protovalidate-buffa-protos", version = "0.7.2" }
 quote = "1.0.35"
 syn = { version = "3.0.0", features = ["full"] }

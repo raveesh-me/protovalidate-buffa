@@ -180,7 +180,7 @@ pub fn render_with_options(messages: &[MessageValidators], opts: &Options) -> Re
     let unsupported = UNSUPPORTED.with(|u| std::mem::take(&mut *u.borrow_mut()));
     if opts.strict && !unsupported.is_empty() {
         anyhow::bail!(
-            "strict: {} CEL rule(s) can't be transpiled:\n{}",
+            "strict: {} rule(s) can't be generated:\n{}",
             unsupported.len(),
             unsupported.join("\n")
         );
@@ -191,9 +191,48 @@ pub fn render_with_options(messages: &[MessageValidators], opts: &Options) -> Re
 thread_local! {
     /// The message being rendered, for diagnostics.
     static CURRENT_MESSAGE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// Every CEL rule rendered as a runtime-error marker because the
-    /// transpiler couldn't handle it, as "`<message>`: rule `<id>`: `<expr>`".
+    /// Every rule rendered as a runtime marker instead of a check: CEL the
+    /// transpiler can't handle, and patterns that aren't valid RE2.
     static UNSUPPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records a rule [`Options::strict`] rejects, once per message.
+fn record_for_strict(line: String) {
+    UNSUPPORTED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.contains(&line) {
+            u.push(line);
+        }
+    });
+}
+
+/// A `pattern` (or a literal CEL `matches()` pattern) that isn't valid RE2:
+/// recorded for [`Options::strict`], and emitted as a compile-error marker
+/// that `validate()` reports as [`ValidationError::compile_error`].
+///
+/// [`ValidationError::compile_error`]: https://docs.rs/protovalidate-buffa
+pub(crate) fn invalid_pattern(pattern: &str, reason: &str) -> TokenStream {
+    note_invalid_pattern(pattern, reason);
+    compile_error_marker(&format!("invalid regular expression /{pattern}/: {reason}"))
+}
+
+/// Records a pattern that isn't valid RE2 for [`Options::strict`].
+pub(crate) fn note_invalid_pattern(pattern: &str, reason: &str) {
+    let message = CURRENT_MESSAGE.with(|m| m.borrow().clone());
+    record_for_strict(format!("- `{message}`: pattern `{pattern}`: {reason}"));
+}
+
+/// A violation `validate()` lifts to `compile_error`.
+pub(crate) fn compile_error_marker(reason: &str) -> TokenStream {
+    quote! {
+        violations.push(::protovalidate_buffa::Violation {
+            field: ::protovalidate_buffa::FieldPath::default(),
+            rule: ::protovalidate_buffa::FieldPath::default(),
+            rule_id: ::std::borrow::Cow::Borrowed("__compile_error__"),
+            message: ::std::borrow::Cow::Borrowed(#reason),
+            for_key: false,
+        });
+    }
 }
 
 /// Where an untranspilable CEL rule was declared.
@@ -217,14 +256,10 @@ pub(crate) fn unsupported_cel(site: CelSite, rule_id: &str, expression: &str) ->
         CelSite::Field => ("field", "unsupported CEL"),
         CelSite::Predefined => ("predefined", "unsupported predefined CEL"),
     };
-    // Owned and view impls render each rule twice; report it once.
-    let line = format!("- `{message}`: {kind} rule `{rule_id}`: `{expression}`");
-    UNSUPPORTED.with(|u| {
-        let mut u = u.borrow_mut();
-        if !u.contains(&line) {
-            u.push(line);
-        }
-    });
+    // Owned and view impls render each rule twice; it's recorded once.
+    record_for_strict(format!(
+        "- `{message}`: {kind} rule `{rule_id}`: `{expression}`"
+    ));
     cel::emit_runtime_error_violation(rule_id, &format!("{marker}: {expression}"))
 }
 
@@ -649,6 +684,20 @@ fn render_message(msg: &MessageValidators, schemas: &cel::SchemaIndex) -> Result
                     #( #oneof_blocks )*
                     #( #message_oneof_blocks )*
                     #( #cel_calls )*
+                    // A rule that couldn't be compiled (an invalid pattern)
+                    // makes the whole message uncheckable.
+                    if let Some(index) = violations
+                        .iter()
+                        .position(|v| v.rule_id == "__compile_error__")
+                    {
+                        let v = violations.swap_remove(index);
+                        return ::core::result::Result::Err(
+                            ::protovalidate_buffa::ValidationError {
+                                compile_error: ::core::option::Option::Some(v.message.into_owned()),
+                                ..::core::default::Default::default()
+                            },
+                        );
+                    }
                     // Lift any `__cel_runtime_error__` marker violation to the
                     // typed `runtime_error` field so callers can pattern-match
                     // instead of sniffing `rule_id` strings.

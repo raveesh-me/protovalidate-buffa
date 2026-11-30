@@ -3,7 +3,7 @@
 
 use protoc_gen_protovalidate_buffa::emit::{Options, render_with_options};
 use protoc_gen_protovalidate_buffa::scan::{
-    CelRule, FieldKind, FieldValidator, Ignore, MessageValidators, StandardRules,
+    CelRule, FieldKind, FieldValidator, Ignore, MessageValidators, StandardRules, StringStandard,
 };
 
 /// Constructs the transpiler doesn't handle yet.
@@ -64,7 +64,10 @@ fn strict_names_every_unsupported_rule_and_its_expression() {
     let err = render_with_options(&[message(rules, field)], &options(true))
         .expect_err("strict must fail")
         .to_string();
-    assert!(err.contains("6 CEL rule(s) can't be transpiled"), "{err}");
+    assert!(
+        err.contains("strict: 6 rule(s) can't be generated"),
+        "{err}"
+    );
     for (id, expression) in UNSUPPORTED {
         assert!(
             err.contains(&format!("`test.v1.M`: message rule `{id}`: `{expression}`")),
@@ -106,4 +109,36 @@ fn strict_accepts_rules_the_transpiler_handles() {
 #[test]
 fn the_default_is_not_strict() {
     assert!(!Options::default().strict);
+}
+
+fn with_pattern(pattern: &str) -> MessageValidators {
+    let mut m = message(Vec::new(), Vec::new());
+    m.field_rules[0].standard = StandardRules {
+        string: Some(StringStandard {
+            pattern: Some(pattern.to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    m
+}
+
+#[test]
+fn strict_rejects_a_pattern_that_isnt_re2() {
+    let err = render_with_options(&[with_pattern("^a{1001}$")], &options(true))
+        .expect_err("strict must fail")
+        .to_string();
+    assert!(
+        err.contains("`test.v1.M`: pattern `^a{1001}$`: repetition count over 1000"),
+        "{err}"
+    );
+}
+
+#[test]
+fn without_strict_an_invalid_pattern_is_a_compile_error_not_a_panic() {
+    let files = render_with_options(&[with_pattern("^a{1001}$")], &options(false))
+        .expect("non-strict generation succeeds");
+    let src: String = files.into_iter().filter_map(|f| f.content).collect();
+    assert!(src.contains("__compile_error__"), "{src}");
+    assert!(!src.contains(".expect("), "{src}");
 }

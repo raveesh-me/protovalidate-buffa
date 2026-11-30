@@ -14,6 +14,27 @@ const STR_OUTER: i32 = 14;
 
 // https://github.com/mathematic-inc/protovalidate-buffa/discussions/83
 // All presence forms share the same checks, borrowing their value as &str.
+/// The RE2 `pattern`, translated and compiled at code-generation time: a
+/// statement binding `re: Option<&Regex>` (cached), or the compile-error
+/// marker when the pattern isn't valid RE2.
+fn compiled_pattern(pattern: &str, cache_ident: &syn::Ident) -> Result<TokenStream, TokenStream> {
+    match ::protovalidate_buffa::re2::compile(pattern) {
+        Ok(_) => {
+            let translated = ::protovalidate_buffa::re2::translate(pattern)
+                .map_err(|reason| super::invalid_pattern(pattern, &reason))?;
+            Ok(quote! {
+                static #cache_ident: ::std::sync::OnceLock<
+                    ::core::option::Option<::protovalidate_buffa::regex::Regex>,
+                > = ::std::sync::OnceLock::new();
+                let re = #cache_ident
+                    .get_or_init(|| ::protovalidate_buffa::regex::Regex::new(#translated).ok())
+                    .as_ref();
+            })
+        }
+        Err(reason) => Err(super::invalid_pattern(pattern, &reason)),
+    }
+}
+
 fn emit_string_value(value: &TokenStream, site: &RuleSite, s: &StringStandard) -> Vec<TokenStream> {
     let for_key = site.for_key();
     let value_str = quote! { ::core::convert::AsRef::<str>::as_ref(&(#value)) };
@@ -60,25 +81,30 @@ fn emit_string_value(value: &TokenStream, site: &RuleSite, s: &StringStandard) -
         let cache_ident = format_ident!("RE_PATTERN");
         let field = site.field_path();
         let rule = site.rule("string", STR_OUTER, "pattern", 6, "String");
-        out.push(quote! {
-            {
-                static #cache_ident: ::std::sync::OnceLock<::protovalidate_buffa::regex::Regex> =
-                    ::std::sync::OnceLock::new();
-                let re = #cache_ident.get_or_init(|| {
-                    ::protovalidate_buffa::regex::Regex::new(#pat_str)
-                        .expect("pattern regex compiled at code-gen time")
-                });
-                if !re.is_match(#value_str) {
-                    violations.push(::protovalidate_buffa::Violation {
-                        field: #field, rule: #rule,
-                        rule_id: ::std::borrow::Cow::Borrowed("string.pattern"),
-                        message: ::std::borrow::Cow::Owned(::std::format!(
-                            "value must match pattern /{}/", #pat_str
-                        )),
-                        for_key: #for_key,
-                    });
+        let uncompiled =
+            super::compile_error_marker(&format!("regular expression /{pat_str}/ doesn't compile"));
+        out.push(match compiled_pattern(pat_str, &cache_ident) {
+            Ok(re) => quote! {
+                {
+                    #re
+                    match re {
+                        ::core::option::Option::Some(re) => {
+                            if !re.is_match(#value_str) {
+                                violations.push(::protovalidate_buffa::Violation {
+                                    field: #field, rule: #rule,
+                                    rule_id: ::std::borrow::Cow::Borrowed("string.pattern"),
+                                    message: ::std::borrow::Cow::Owned(::std::format!(
+                                        "value must match pattern /{}/", #pat_str
+                                    )),
+                                    for_key: #for_key,
+                                });
+                            }
+                        }
+                        ::core::option::Option::None => { #uncompiled }
+                    }
                 }
-            }
+            },
+            Err(invalid) => invalid,
         });
     }
 
@@ -725,16 +751,21 @@ fn emit_bytes_value(value: &TokenStream, site: &RuleSite, b: &BytesStandard) -> 
         let cache_ident = format_ident!("RE_BYTES_PATTERN");
         let field = site.field_path();
         let rule = site.rule("bytes", BYTES_OUTER, "pattern", 4, "String");
+        let re = match compiled_pattern(pat_str, &cache_ident) {
+            Ok(re) => re,
+            Err(invalid) => {
+                out.push(invalid);
+                return out;
+            }
+        };
+        let uncompiled =
+            super::compile_error_marker(&format!("regular expression /{pat_str}/ doesn't compile"));
         out.push(quote! {
             {
-                static #cache_ident: ::std::sync::OnceLock<::protovalidate_buffa::regex::Regex> =
-                    ::std::sync::OnceLock::new();
-                let re = #cache_ident.get_or_init(|| {
-                    ::protovalidate_buffa::regex::Regex::new(#pat_str)
-                        .expect("pattern regex compiled at code-gen time")
-                });
-                match ::std::str::from_utf8(#value_slice) {
-                    Ok(s) => {
+                #re
+                match (re, ::std::str::from_utf8(#value_slice)) {
+                    (::core::option::Option::None, _) => { #uncompiled }
+                    (::core::option::Option::Some(re), ::core::result::Result::Ok(s)) => {
                         if !re.is_match(s) {
                             violations.push(::protovalidate_buffa::Violation {
                                 field: #field, rule: #rule,
@@ -746,7 +777,7 @@ fn emit_bytes_value(value: &TokenStream, site: &RuleSite, b: &BytesStandard) -> 
                             });
                         }
                     }
-                    Err(_) => {
+                    (::core::option::Option::Some(_), ::core::result::Result::Err(_)) => {
                         return ::core::result::Result::Err(
                             ::protovalidate_buffa::ValidationError {
                                 runtime_error: ::core::option::Option::Some(

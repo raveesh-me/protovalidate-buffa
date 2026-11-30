@@ -1026,7 +1026,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn str_method(
-        &self,
+        &mut self,
         name: &str,
         target: &Compiled,
         arg: &Compiled,
@@ -1051,25 +1051,34 @@ impl<'a> Compiler<'a> {
     }
 
     fn regex_match(
-        &self,
+        &mut self,
         target_str: &TokenStream,
         pattern: &Compiled,
     ) -> Result<TokenStream, FallbackReason> {
-        // Literal pattern: bake into a `OnceLock<Regex>` so the compile
-        // happens once at first call. Dynamic pattern: compile per-call.
-        // The dynamic path returns `false` on an invalid pattern instead
-        // of raising — CEL's `matches()` raises a runtime error on an
-        // unparseable regex, but emitting one here would require a
-        // violation-construction site the inner expression doesn't have;
-        // false is the safe under-approximation (the resulting rule will
-        // simply not match).
+        // Patterns are RE2: translate them to the `regex` dialect (ASCII
+        // `\d \w \s \b`, `\Q…\E`, RE2's limits) at code-generation time
+        // when they're literals, and at evaluation time otherwise.
         if let Some(ConstValue::Str(p)) = &pattern.constant {
-            let pat = p.clone();
+            let translated = ::protovalidate_buffa::re2::compile(p)
+                .and_then(|_| ::protovalidate_buffa::re2::translate(p))
+                .map_err(|reason| {
+                    crate::emit::note_invalid_pattern(p, &reason);
+                    FallbackReason::runtime_error(format!(
+                        "invalid regular expression /{p}/: {reason}"
+                    ))
+                })?;
+            let raised = self.raise("invalid regular expression", &quote! { false });
             return Ok(quote! {
                 ({
-                    static __RE: ::std::sync::OnceLock<::protovalidate_buffa::regex::Regex> = ::std::sync::OnceLock::new();
-                    let re = __RE.get_or_init(|| ::protovalidate_buffa::regex::Regex::new(#pat).expect("CEL regex compile"));
-                    re.is_match(#target_str)
+                    static __RE: ::std::sync::OnceLock<
+                        ::core::option::Option<::protovalidate_buffa::regex::Regex>,
+                    > = ::std::sync::OnceLock::new();
+                    match __RE
+                        .get_or_init(|| ::protovalidate_buffa::regex::Regex::new(#translated).ok())
+                    {
+                        ::core::option::Option::Some(re) => re.is_match(#target_str),
+                        ::core::option::Option::None => #raised,
+                    }
                 })
             });
         }
@@ -1080,8 +1089,13 @@ impl<'a> Compiler<'a> {
             )));
         }
         let pat_str = string_as_str(pattern);
+        // CEL raises a runtime error on a pattern that doesn't compile.
+        let raised = self.raise("invalid regular expression", &quote! { false });
         Ok(quote! {
-            (::protovalidate_buffa::regex::Regex::new(#pat_str).map(|__re| __re.is_match(#target_str)).unwrap_or(false))
+            (match ::protovalidate_buffa::re2::compile(#pat_str) {
+                ::core::result::Result::Ok(__re) => __re.is_match(#target_str),
+                ::core::result::Result::Err(_) => #raised,
+            })
         })
     }
 
@@ -5569,17 +5583,54 @@ mod tests {
         assert_eq!(out.ty, CelType::Bool);
         let s = rendered(&out.tokens);
         assert!(
-            s.contains("OnceLock < :: protovalidate_buffa :: regex :: Regex >"),
+            s.contains("OnceLock < :: core :: option :: Option < :: protovalidate_buffa :: regex :: Regex > , >"),
             "expected cached Regex: {s}"
+        );
+        assert!(!s.contains("expect"), "no panic path: {s}");
+    }
+
+    #[test]
+    fn string_matches_literal_pattern_is_translated_from_re2() {
+        let out = compile_with_this(
+            r"this.matches('^\\d\\Qa.b\\E$')",
+            CelType::Str { owned: false },
+        );
+        let s = rendered(&out.tokens);
+        assert!(
+            s.contains(r#""^[0-9]a\\.b$""#),
+            "expected the RE2 translation: {s}"
+        );
+    }
+
+    #[test]
+    fn string_matches_invalid_literal_pattern_is_a_runtime_error() {
+        let mut c = Compiler::new();
+        c.bind(
+            "this",
+            Binding {
+                rust_expr: quote! { __this },
+                ty: CelType::Str { owned: false },
+                constant: None,
+            },
+        );
+        let e = c
+            .compile("this.matches('a{1001}')")
+            .expect_err("invalid RE2");
+        assert_eq!(e.kind, FallbackKind::RuntimeError);
+        assert!(
+            e.message.contains("repetition count over 1000"),
+            "{}",
+            e.message
         );
     }
 
     #[test]
     fn string_matches_dynamic_pattern_compiles_per_call() {
         // A non-literal pattern can't be baked into a `OnceLock<Regex>`;
-        // emit a per-call `Regex::new(pat).map(...)`. Slower than the
+        // emit a per-call RE2 translation and compile. Slower than the
         // cached path but supports `this.matches(rule)`-style rules where
-        // the pattern is a runtime value.
+        // the pattern is a runtime value. A pattern that doesn't compile
+        // raises a CEL runtime error.
         let mut c = Compiler::new();
         c.bind(
             "this",
@@ -5603,9 +5654,14 @@ mod tests {
         assert_eq!(out.ty, CelType::Bool);
         let s = out.tokens.to_string();
         assert!(
-            s.contains(":: protovalidate_buffa :: regex :: Regex :: new"),
-            "expected per-call Regex::new: {s}"
+            s.contains(":: protovalidate_buffa :: re2 :: compile"),
+            "expected per-call RE2 compile: {s}"
         );
+        assert!(
+            s.contains("invalid regular expression"),
+            "expected a runtime error: {s}"
+        );
+        assert!(c.raises_runtime_errors());
         assert!(
             !s.contains("OnceLock"),
             "dynamic path must not use OnceLock cache: {s}"
