@@ -94,6 +94,12 @@ This workspace also holds `protovalidate-buffa-conformance`, which is private
 This workspace currently targets **buffa 0.9.1**, **connectrpc 0.9**, and
 **Rust 1.89+** (edition 2024).
 
+The plugin accepts proto2, proto3 and editions 2023 through 2026. buffa's
+bundled `descriptor.proto` doesn't know EDITION_2026 yet, so for those files
+the plugin reads the edition from the descriptor's unknown fields
+(`editions::edition_from_unknown_fields`); a test fails once buffa decodes it
+itself, so the workaround can be removed.
+
 The emitted validators reference buffa's generated-code shape directly (field
 placement, map and view types), so the plugin and your `buffa-build` output must
 agree on the buffa minor version. buffa is pre-1.0 and treats **minor bumps as

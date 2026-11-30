@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
         Ok(files) => CodeGeneratorResponse {
             supported_features: Some(1 | 2), // PROTO3_OPTIONAL | SUPPORTS_EDITIONS
             minimum_edition: Some(Edition::EDITION_PROTO2 as i32),
-            maximum_edition: Some(Edition::EDITION_2024 as i32),
+            maximum_edition: Some(protoc_gen_protovalidate_buffa::editions::MAXIMUM_EDITION),
             file: files,
             error: None,
             ..Default::default()

@@ -1704,8 +1704,8 @@ fn gather_field(
 
     // Detect "legacy required" semantics — fields stored as plain T but with
     // explicit presence: proto2 LABEL_REQUIRED, editions LEGACY_REQUIRED.
-    let is_proto2_file =
-        !matches!(file.syntax.as_deref(), Some("proto3" | "editions")) && file.edition.is_none();
+    let is_proto2_file = !matches!(file.syntax.as_deref(), Some("proto3" | "editions"))
+        && !crate::editions::is_editions_file(file);
     let field_presence_for_check = field
         .options
         .as_option()
@@ -1717,7 +1717,7 @@ fn gather_field(
                 .and_then(|o| o.features.as_option())
                 .and_then(|f| f.field_presence)
         });
-    let is_editions_file = file.edition.is_some();
+    let is_editions_file = crate::editions::is_editions_file(file);
     let is_legacy_required = (is_proto2_file
         && field.label == Some(field_descriptor_proto::Label::LABEL_REQUIRED))
         || (is_editions_file
@@ -1847,14 +1847,14 @@ fn classify_field(
                 .and_then(|o| o.features.as_option())
                 .and_then(|f| f.field_presence)
         });
-    let is_editions = file.edition.is_some();
+    let is_editions = crate::editions::is_editions_file(file);
     let is_edition_explicit =
         is_editions && field_presence.is_none_or(|fp| fp == feature_set::FieldPresence::EXPLICIT);
     // proto2: all non-repeated scalar fields (outside oneofs) are Option<T>
     // in buffa. Labels are OPTIONAL or REQUIRED; both produce Option<T>.
     let is_proto2 = !matches!(file.syntax.as_deref(), Some("proto3" | "editions"));
     // But only for proto2-style files, not edition files with unset syntax.
-    let is_proto2 = is_proto2 && file.edition.is_none();
+    let is_proto2 = is_proto2 && !crate::editions::is_editions_file(file);
     // In proto2, a field is inside a real oneof (not Option<T>) when it has
     // an oneof_index and that oneof is not a synthetic proto3-optional one.
     let in_real_oneof = field.oneof_index.is_some_and(|idx| {
