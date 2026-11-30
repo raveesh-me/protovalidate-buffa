@@ -45,6 +45,12 @@ pub struct Options {
     /// on every `validate()` call; when `true`, generation fails and names
     /// every such rule, so the gap surfaces at build time instead.
     pub strict: bool,
+    /// Also generate, per Connect service, a validated trait and an impl of
+    /// the service for `protovalidate_buffa::validated::Validated<S>`
+    /// (default: `None`, off). The value is the Rust path where
+    /// `protoc-gen-connect-rust`'s output is mounted (e.g. `crate::connect`);
+    /// message types resolve under [`Self::proto_module`].
+    pub validated_services: Option<String>,
 }
 
 impl Default for Options {
@@ -54,6 +60,7 @@ impl Default for Options {
             packaging: true,
             file_per_package: false,
             strict: false,
+            validated_services: None,
         }
     }
 }
@@ -65,6 +72,7 @@ pub mod oneof;
 pub mod repeated;
 mod rule_site;
 mod scalar;
+mod services;
 mod value;
 mod wkt;
 
@@ -175,8 +183,40 @@ pub fn render(messages: &[MessageValidators]) -> Result<Vec<File>> {
 ///
 /// See [`render`].
 pub fn render_with_options(messages: &[MessageValidators], opts: &Options) -> Result<Vec<File>> {
+    render_all(messages, Vec::new(), opts)
+}
+
+/// Like [`render_with_options`], with the request's services for
+/// [`Options::validated_services`].
+///
+/// # Errors
+///
+/// As [`render_with_options`], or when a service's message type can't be
+/// resolved.
+pub fn render_request(
+    request: &buffa_codegen::generated::compiler::CodeGeneratorRequest,
+    messages: &[MessageValidators],
+    opts: &Options,
+) -> Result<Vec<File>> {
+    let services = match &opts.validated_services {
+        Some(connect_module) => services::render(
+            request,
+            &opts.proto_module,
+            connect_module,
+            opts.file_per_package,
+        )?,
+        None => Vec::new(),
+    };
+    render_all(messages, services, opts)
+}
+
+fn render_all(
+    messages: &[MessageValidators],
+    services: Vec<services::ServiceFile>,
+    opts: &Options,
+) -> Result<Vec<File>> {
     UNSUPPORTED.with(|u| u.borrow_mut().clear());
-    let files = render_files(messages, opts)?;
+    let files = render_files(messages, services, opts)?;
     let unsupported = UNSUPPORTED.with(|u| std::mem::take(&mut *u.borrow_mut()));
     if opts.strict && !unsupported.is_empty() {
         anyhow::bail!(
@@ -263,7 +303,11 @@ pub(crate) fn unsupported_cel(site: CelSite, rule_id: &str, expression: &str) ->
     cel::emit_runtime_error_violation(rule_id, &format!("{marker}: {expression}"))
 }
 
-fn render_files(messages: &[MessageValidators], opts: &Options) -> Result<Vec<File>> {
+fn render_files(
+    messages: &[MessageValidators],
+    services: Vec<services::ServiceFile>,
+    opts: &Options,
+) -> Result<Vec<File>> {
     use std::collections::BTreeMap;
 
     let schemas = cel::build_schema_index(messages);
@@ -313,6 +357,38 @@ fn render_files(messages: &[MessageValidators], opts: &Options) -> Result<Vec<Fi
             }
         };
         by_package.entry(package).or_default().push(path.clone());
+        files.push(File {
+            name: Some(path),
+            content: Some(prettyplease::unparse(&parsed)),
+            insertion_point: None,
+            generated_code_info: None.into(),
+            ..Default::default()
+        });
+    }
+
+    for service in services {
+        let stem = if opts.file_per_package {
+            let filename = buffa_codegen::package_to_filename(&service.key);
+            filename
+                .strip_suffix(".rs")
+                .unwrap_or(&filename)
+                .to_string()
+        } else {
+            service.key.trim_end_matches(".proto").replace('/', ".")
+        };
+        let path = format!("{stem}.validated.rs");
+        let items = service.items;
+        let body = quote! {
+            #items
+        };
+        let body_str = body.to_string();
+        let parsed = syn::parse2(body).map_err(|e| {
+            anyhow::anyhow!("syn parse failed for {path}: {e}\n--- BEGIN TOKENS ---\n{body_str}\n--- END TOKENS ---")
+        })?;
+        by_package
+            .entry(service.package)
+            .or_default()
+            .push(path.clone());
         files.push(File {
             name: Some(path),
             content: Some(prettyplease::unparse(&parsed)),

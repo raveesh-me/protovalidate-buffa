@@ -44,6 +44,8 @@ pub mod rules;
 
 #[cfg(feature = "connect")]
 mod connect;
+#[cfg(feature = "connect")]
+pub mod validated;
 // Re-export `regex` so generated patterns (`::protovalidate_buffa::regex::Regex`)
 // resolve without each downstream crate having to add a direct `regex` dep.
 // `buffa` is re-exported for convenience but generated code uses the

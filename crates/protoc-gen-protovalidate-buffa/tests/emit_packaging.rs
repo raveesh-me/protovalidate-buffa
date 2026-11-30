@@ -148,6 +148,7 @@ fn flat_output_ignores_proto_module_even_when_it_is_invalid() {
         packaging: false,
         file_per_package: true,
         strict: false,
+        validated_services: None,
     };
     assert_eq!(
         emit::render_with_options(&scan::gather(&request).unwrap(), &options).unwrap(),
@@ -342,4 +343,38 @@ fn packaged_unnamed_package_uses_buffa_stem_and_root_import() {
     let root = response.file[2].content.as_deref().unwrap();
     assert!(root.contains("use crate::proto::*;"));
     assert!(root.contains("include!(\"__buffa.mod.rs\");"));
+}
+
+#[test]
+fn validated_services_needs_a_path() {
+    let mut req = request();
+    req.parameter = Some("validated_services=".into());
+    let response = invoke_plugin(&req);
+    let error = response.error.expect("empty path is an error");
+    assert!(
+        error.contains("validated_services needs the path"),
+        "{error}"
+    );
+}
+
+#[test]
+fn validated_services_emits_nothing_for_files_without_services() {
+    let mut req = request();
+    req.parameter =
+        Some("packaging=false,file_per_package=true,validated_services=crate::connect".into());
+    let response = invoke_plugin(&req);
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert!(
+        response.file.iter().all(|f| !f
+            .name
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(".validated.rs")),
+        "{:?}",
+        response
+            .file
+            .iter()
+            .map(|f| f.name.clone())
+            .collect::<Vec<_>>()
+    );
 }

@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package echo.v1;
+
+import "buf/validate/validate.proto";
+
+message EchoRequest {
+  string text = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+message EchoResponse {
+  string text = 1 [(buf.validate.field).string.pattern = "^ok"];
+}
+
+service EchoService {
+  rpc Echo(EchoRequest) returns (EchoResponse);
+  rpc Repeat(EchoRequest) returns (stream EchoResponse);
+  rpc Collect(stream EchoRequest) returns (EchoResponse);
+  rpc Chat(stream EchoRequest) returns (stream EchoResponse);
+  // Same type both ways, so a received item can be sent back as is.
+  rpc Relay(stream EchoResponse) returns (stream EchoResponse);
+}

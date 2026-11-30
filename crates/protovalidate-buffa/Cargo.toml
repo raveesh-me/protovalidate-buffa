@@ -12,7 +12,10 @@ categories.workspace = true
 
 [features]
 default = ["connect"]
-connect = ["dep:base64", "dep:connectrpc", "protos"]
+connect = ["dep:base64", "dep:connectrpc", "dep:futures-core", "protos"]
+# Report response validation failures (field paths and rule ids) as
+# `tracing` error events.
+tracing = ["dep:tracing"]
 json = ["protos", "protovalidate-buffa-protos/json"]
 protos = ["dep:buffa-descriptor", "dep:protovalidate-buffa-protos"]
 # Bundle IANA timezone data for CEL timestamp accessors with a timezone argument.
@@ -24,12 +27,14 @@ buffa = "0.9.1"
 buffa-descriptor = { version = "0.9.1", optional = true }
 connectrpc = { version = "0.9.1", default-features = false, optional = true }
 fluent-uri = ">=0.3.0, <0.5"
+futures-core = { version = "0.3.31", optional = true }
 http = "1.1.0"
 ipnet = ">=0.27.0, <3"
 percent-encoding = "2.3.0"
 protovalidate-buffa-macros = { path = "../protovalidate-buffa-macros", version = "0.4.2" }
 protovalidate-buffa-protos = { path = "../protovalidate-buffa-protos", version = "0.7.2", optional = true }
 regex = "1.5.5"
+tracing = { version = "0.1.41", optional = true }
 time = { version = "0.3.54", default-features = false, features = ["large-dates", "parsing", "std"] }
 tzdb = { version = ">=0.4.10, <0.8", default-features = false, optional = true }
 ulid = ">=0.3.0, <4"

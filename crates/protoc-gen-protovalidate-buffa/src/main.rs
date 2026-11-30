@@ -41,7 +41,7 @@ fn run(
 ) -> anyhow::Result<Vec<buffa_codegen::generated::compiler::code_generator_response::File>> {
     let opts = parse_opts(request.parameter.as_deref().unwrap_or(""))?;
     let validators = scan::gather(request)?;
-    emit::render_with_options(&validators, &opts)
+    emit::render_request(request, &validators, &opts)
 }
 
 /// Parse the `opt: [...]` parameters passed via `buf.gen.yaml`. Accepts a
@@ -57,6 +57,15 @@ fn parse_opts(parameter: &str) -> anyhow::Result<emit::Options> {
         }
         let (key, value) = part.split_once('=').unwrap_or((part, "true"));
         match key.trim() {
+            "validated_services" if part.contains('=') => {
+                let path = value.trim();
+                if path.is_empty() {
+                    anyhow::bail!(
+                        "validated_services needs the path protoc-gen-connect-rust's output is mounted at, e.g. validated_services=crate::connect"
+                    );
+                }
+                opts.validated_services = Some(path.to_string());
+            }
             "proto_module" if part.contains('=') => {
                 opts.proto_module = value.trim().to_string();
             }

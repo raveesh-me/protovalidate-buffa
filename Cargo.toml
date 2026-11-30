@@ -4,6 +4,7 @@ members = [
   "crates/protoc-gen-protovalidate-buffa",
   "crates/protovalidate-buffa",
   "crates/protovalidate-buffa-conformance",
+  "crates/protovalidate-buffa-connect-tests",
   "crates/protovalidate-buffa-macros",
   "crates/protovalidate-buffa-protos",
   "examples/packaging",

@@ -249,7 +249,48 @@ emit::Options {
 
 Code that previously constructed `Options` with only `proto_module` must add
 `..Default::default()` or set both new fields explicitly. The same goes for
-`strict` (below): an exhaustive `Options { .. }` literal must add it.
+`strict` and `validated_services` (below): an exhaustive `Options { .. }`
+literal must add them.
+
+### Validate requests, responses and stream items around a Connect service
+
+`validated_services=<path>` also generates, for each Connect service `Foo`, a
+`FooValidated` trait and an `impl Foo for Validated<S>` for every
+`S: FooValidated`. The path is where `protoc-gen-connect-rust`'s output is
+mounted (its `buffa_module`-style root, e.g. `crate::connect`):
+
+```yaml
+- local: protoc-gen-protovalidate-buffa
+  out: gen/validate
+  opt: [proto_module=crate::proto, validated_services=crate::connect]
+```
+
+`FooValidated` mirrors connect's `Foo` trait method for method, but bounds
+every response body and stream item by `Validate` as well as `Encodable`, so
+the wrapper can validate what the handler returns before it is encoded.
+Owned messages, views (`OwnedView`), `MaybeBorrowed` and `StreamMessage` all
+implement `Validate`. Implement `FooValidated` and register
+`Validated(service)`:
+
+```rust
+use protovalidate_buffa::validated::Validated;
+
+let router = connectrpc::Router::new().add_service(Arc::new(Validated(MyFoo)));
+```
+
+- A request that fails validation is rejected with `invalid_argument`, and
+  the handler is never called.
+- A response that fails becomes `internal`; its body is never encoded.
+- A server-stream item that fails ends the stream with `internal`. Every
+  outgoing item is validated, however it was built.
+- A client-stream item that fails is yielded to the handler as an
+  `invalid_argument` error and ends the inbound stream; the call ends with
+  that error whatever the handler returns.
+- Response failures are logged (with the `tracing` feature) with each
+  violation's field path and rule id, never the field's value.
+
+Because validation runs inside the service, it covers every protocol
+connect-rust serves, and runs after any Tower layers around the router.
 
 ### Fail generation on CEL the transpiler can't handle
 
