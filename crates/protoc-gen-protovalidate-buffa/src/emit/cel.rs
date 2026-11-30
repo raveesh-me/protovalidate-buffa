@@ -40,9 +40,10 @@ pub(crate) fn emit_message_level(
         }
         // Unsupported CEL — emit a runtime-error violation so users see a
         // clear runtime signal that the rule couldn't be transpiled.
-        calls.push(emit_runtime_error_violation(
+        calls.push(super::unsupported_cel(
+            super::CelSite::Message,
             &rule.id,
-            &format!("unsupported CEL: {}", rule.expression),
+            &rule.expression,
         ));
     }
     (statics, calls)

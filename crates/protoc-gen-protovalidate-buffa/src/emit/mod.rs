@@ -40,6 +40,11 @@ pub struct Options {
     /// use the package name as the filename stem, or `__buffa` for the unnamed
     /// package, matching Buffa. Independent of [`Self::packaging`].
     pub file_per_package: bool,
+    /// Fail code generation when a CEL rule can't be transpiled (default:
+    /// `false`). When `false`, such a rule becomes a runtime-error violation
+    /// on every `validate()` call; when `true`, generation fails and names
+    /// every such rule, so the gap surfaces at build time instead.
+    pub strict: bool,
 }
 
 impl Default for Options {
@@ -48,6 +53,7 @@ impl Default for Options {
             proto_module: "crate::proto".to_string(),
             packaging: true,
             file_per_package: false,
+            strict: false,
         }
     }
 }
@@ -169,6 +175,60 @@ pub fn render(messages: &[MessageValidators]) -> Result<Vec<File>> {
 ///
 /// See [`render`].
 pub fn render_with_options(messages: &[MessageValidators], opts: &Options) -> Result<Vec<File>> {
+    UNSUPPORTED.with(|u| u.borrow_mut().clear());
+    let files = render_files(messages, opts)?;
+    let unsupported = UNSUPPORTED.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    if opts.strict && !unsupported.is_empty() {
+        anyhow::bail!(
+            "strict: {} CEL rule(s) can't be transpiled:\n{}",
+            unsupported.len(),
+            unsupported.join("\n")
+        );
+    }
+    Ok(files)
+}
+
+thread_local! {
+    /// The message being rendered, for diagnostics.
+    static CURRENT_MESSAGE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Every CEL rule rendered as a runtime-error marker because the
+    /// transpiler couldn't handle it, as "`<message>`: rule `<id>`: `<expr>`".
+    static UNSUPPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Where an untranspilable CEL rule was declared.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CelSite {
+    /// `(buf.validate.message).cel`.
+    Message,
+    /// `(buf.validate.field).cel` or `cel_expression`.
+    Field,
+    /// A predefined rule's CEL.
+    Predefined,
+}
+
+/// Emits the runtime-error marker for a CEL rule the transpiler can't
+/// handle (unchanged when not strict), and records the rule so
+/// [`Options::strict`] can fail generation.
+pub(crate) fn unsupported_cel(site: CelSite, rule_id: &str, expression: &str) -> TokenStream {
+    let message = CURRENT_MESSAGE.with(|m| m.borrow().clone());
+    let (kind, marker) = match site {
+        CelSite::Message => ("message", "unsupported CEL"),
+        CelSite::Field => ("field", "unsupported CEL"),
+        CelSite::Predefined => ("predefined", "unsupported predefined CEL"),
+    };
+    // Owned and view impls render each rule twice; report it once.
+    let line = format!("- `{message}`: {kind} rule `{rule_id}`: `{expression}`");
+    UNSUPPORTED.with(|u| {
+        let mut u = u.borrow_mut();
+        if !u.contains(&line) {
+            u.push(line);
+        }
+    });
+    cel::emit_runtime_error_violation(rule_id, &format!("{marker}: {expression}"))
+}
+
+fn render_files(messages: &[MessageValidators], opts: &Options) -> Result<Vec<File>> {
     use std::collections::BTreeMap;
 
     let schemas = cel::build_schema_index(messages);
@@ -400,7 +460,10 @@ fn render_package_node(
 fn render_file(msgs: &[&MessageValidators], schemas: &cel::SchemaIndex) -> Result<TokenStream> {
     let impls: Vec<TokenStream> = msgs
         .iter()
-        .map(|m| render_message(m, schemas))
+        .map(|m| {
+            CURRENT_MESSAGE.with(|c| c.borrow_mut().clone_from(&m.proto_name));
+            render_message(m, schemas)
+        })
         .collect::<Result<_>>()?;
     Ok(quote! {
         use super::*;

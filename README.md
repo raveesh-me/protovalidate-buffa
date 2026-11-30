@@ -242,7 +242,27 @@ emit::Options {
 ```
 
 Code that previously constructed `Options` with only `proto_module` must add
-`..Default::default()` or set both new fields explicitly.
+`..Default::default()` or set both new fields explicitly. The same goes for
+`strict` (below): an exhaustive `Options { .. }` literal must add it.
+
+### Fail generation on CEL the transpiler can't handle
+
+By default, a CEL rule the transpiler can't turn into Rust still generates:
+every `validate()` of that message then returns a `runtime_error` naming the
+rule. `strict=true` makes such a rule a code-generation error instead, listing
+every one with its message, rule id and expression, so the gap is found at
+build time rather than in production:
+
+```yaml
+- local: protoc-gen-protovalidate-buffa
+  out: gen/proto
+  opt: [strict=true]
+```
+
+For in-process generation, set `emit::Options { strict: true, ..Default::default() }`.
+Rules the transpiler proves always fail at evaluation time (for example
+`dyn(this).<unknown_field>`) are CEL runtime errors by the spec, and stay so
+under `strict`.
 
 Two [runnable examples](examples/packaging/) demonstrate per-source output and
 per-package output with an enum from another package. Both

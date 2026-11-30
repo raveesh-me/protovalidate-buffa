@@ -126,10 +126,7 @@ pub(super) fn emit_custom(
             )
         });
         checks.push(check.unwrap_or_else(|| {
-            cel::emit_runtime_error_violation(
-                &rule.id,
-                &format!("unsupported CEL: {}", rule.expression),
-            )
+            super::unsupported_cel(super::CelSite::Field, &rule.id, &rule.expression)
         }));
     }
     for rule in &rules.standard.predefined {
@@ -160,10 +157,7 @@ pub(super) fn emit_custom(
             )
         });
         checks.push(check.unwrap_or_else(|| {
-            cel::emit_runtime_error_violation(
-                &rule.id,
-                &format!("unsupported predefined CEL: {}", rule.expression),
-            )
+            super::unsupported_cel(super::CelSite::Predefined, &rule.id, &rule.expression)
         }));
     }
     checks

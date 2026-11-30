@@ -60,7 +60,7 @@ fn parse_opts(parameter: &str) -> anyhow::Result<emit::Options> {
             "proto_module" if part.contains('=') => {
                 opts.proto_module = value.trim().to_string();
             }
-            key @ ("packaging" | "file_per_package") => {
+            key @ ("packaging" | "file_per_package" | "strict") => {
                 let enabled = match value.trim() {
                     "true" => true,
                     "false" => false,
@@ -68,6 +68,7 @@ fn parse_opts(parameter: &str) -> anyhow::Result<emit::Options> {
                 };
                 match key {
                     "packaging" => opts.packaging = enabled,
+                    "strict" => opts.strict = enabled,
                     _ => opts.file_per_package = enabled,
                 }
             }
