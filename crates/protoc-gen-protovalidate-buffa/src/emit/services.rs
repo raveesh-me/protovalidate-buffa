@@ -34,6 +34,7 @@ pub(crate) fn render(
     proto_module: &str,
     connect_module: &str,
     file_per_package: bool,
+    seal: Option<&super::Seal>,
 ) -> Result<Vec<ServiceFile>> {
     let mut config = buffa_codegen::CodeGenConfig::default();
     config.extern_paths = vec![(".".to_string(), proto_module.to_string())];
@@ -57,7 +58,7 @@ pub(crate) fn render(
         let package = file.package.clone().unwrap_or_default();
         let mut items = TokenStream::new();
         for service in &file.service {
-            items.extend(render_service(&ctx, file, service, connect_module)?);
+            items.extend(render_service(&ctx, file, service, connect_module, seal)?);
         }
         let key = if file_per_package {
             package.clone()
@@ -103,6 +104,7 @@ fn render_service(
     file: &FileDescriptorProto,
     service: &ServiceDescriptorProto,
     connect_module: &str,
+    seal: Option<&super::Seal>,
 ) -> Result<TokenStream> {
     let package = file.package.as_deref().unwrap_or_default();
     let service_name = service.name.as_deref().unwrap_or_default();
@@ -274,9 +276,31 @@ fn render_service(
         }
     }
     let allows = super::gen_allows();
+    // With `sealed`, a private module holds the seal: only the wrapper
+    // around a type implementing the bound satisfies it.
+    let (seal_items, seal_bound) = seal.map_or_else(
+        || (TokenStream::new(), TokenStream::new()),
+        |seal| {
+            let module = format_ident!("__{}_sealed", service_name.to_snake_case());
+            let bound = rust_path_to_tokens(&seal_bound_path(&seal.bound, package, service_name));
+            let wrapper = rust_path_to_tokens(&seal.wrapper);
+            (
+                quote! {
+                    #[doc(hidden)]
+                    mod #module {
+                        pub trait Sealed {}
+                        impl<S: #bound> Sealed for #wrapper<S> {}
+                    }
+                },
+                quote! { #module::Sealed + },
+            )
+        },
+    );
     Ok(quote! {
+        #seal_items
+
         #[doc = #doc]
-        pub trait #validated_trait: Send + Sync + 'static {
+        pub trait #validated_trait: #seal_bound Send + Sync + 'static {
             #( #trait_methods )*
         }
 
@@ -297,4 +321,25 @@ fn type_path(
         .rust_type_relative(proto_fqn, package, 0)
         .with_context(|| format!("type {proto_fqn} not found in descriptor set"))?;
     Ok(rust_path_to_tokens(&path))
+}
+
+/// [`super::Seal::bound`] with its placeholders filled in: `{package}` as
+/// the proto package's module path, `{service}` as the service's name.
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "`{package}` and `{service}` are the option's own placeholders, not format arguments"
+)]
+fn seal_bound_path(pattern: &str, package: &str, service: &str) -> String {
+    let package_path = package
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(buffa_codegen::idents::escape_mod_ident)
+        .collect::<Vec<_>>()
+        .join("::");
+    pattern
+        .replace("{package}", &package_path)
+        .replace("{service}", service)
+        .replace("::::", "::")
+        .trim_end_matches("::")
+        .to_owned()
 }

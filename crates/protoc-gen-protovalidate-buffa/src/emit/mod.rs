@@ -51,6 +51,28 @@ pub struct Options {
     /// `protoc-gen-connect-rust`'s output is mounted (e.g. `crate::connect`);
     /// message types resolve under [`Self::proto_module`].
     pub validated_services: Option<String>,
+    /// Seal each generated validated trait (default: `None`, off; needs
+    /// [`Self::validated_services`]). Per service `Foo`, `FooValidated` gets
+    /// a supertrait in a private module next to it, implemented only for
+    /// the wrapper ([`Seal::wrapper`]) around an `S` implementing the bound
+    /// ([`Seal::bound`]). Then
+    /// nothing else can implement `FooValidated`: another impl either
+    /// conflicts with a generic one over the wrapper or can't satisfy the
+    /// seal, which code outside the generated module can't name. A second
+    /// generator uses this to guarantee its wrapper is the only way a
+    /// service is registered.
+    pub sealed: Option<Seal>,
+}
+
+/// [`Options::sealed`]: the one type that may implement a validated trait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seal {
+    /// The wrapper's path, taking one type parameter (e.g. `::auth::Authorized`).
+    pub wrapper: String,
+    /// The trait the wrapped type must implement, as a path pattern with
+    /// `{package}` (the proto package as a Rust module path) and `{service}`
+    /// (the service's name), e.g. `crate::auth::{package}::{service}Authorized`.
+    pub bound: String,
 }
 
 impl Default for Options {
@@ -61,6 +83,7 @@ impl Default for Options {
             file_per_package: false,
             strict: false,
             validated_services: None,
+            sealed: None,
         }
     }
 }
@@ -204,6 +227,7 @@ pub fn render_request(
             &opts.proto_module,
             connect_module,
             opts.file_per_package,
+            opts.sealed.as_ref(),
         )?,
         None => Vec::new(),
     };

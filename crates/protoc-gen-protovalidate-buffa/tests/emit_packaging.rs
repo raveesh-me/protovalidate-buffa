@@ -149,6 +149,7 @@ fn flat_output_ignores_proto_module_even_when_it_is_invalid() {
         file_per_package: true,
         strict: false,
         validated_services: None,
+        sealed: None,
     };
     assert_eq!(
         emit::render_with_options(&scan::gather(&request).unwrap(), &options).unwrap(),

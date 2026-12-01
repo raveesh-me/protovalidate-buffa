@@ -249,8 +249,8 @@ emit::Options {
 
 Code that previously constructed `Options` with only `proto_module` must add
 `..Default::default()` or set both new fields explicitly. The same goes for
-`strict` and `validated_services` (below): an exhaustive `Options { .. }`
-literal must add them.
+`strict`, `validated_services` and `sealed` (below): an exhaustive
+`Options { .. }` literal must add them.
 
 ### Validate requests, responses and stream items around a Connect service
 
@@ -288,6 +288,44 @@ let router = connectrpc::Router::new().add_service(Arc::new(Validated(MyFoo)));
   that error whatever the handler returns.
 - Response failures are logged (with the `tracing` feature) with each
   violation's field path and rule id, never the field's value.
+
+#### Sealing the validated traits to one wrapper
+
+`sealed_wrapper=<path>` and `sealed_bound=<pattern>` (together, and only
+with `validated_services`) make one wrapper type the only implementor of
+each `FooValidated`. Another generator emits that wrapper's impl, for
+example an authorization layer whose impl checks permissions before
+calling the service:
+
+```yaml
+opt:
+  - validated_services=crate::connect
+  - sealed_wrapper=::auth::Authorized
+  - sealed_bound=crate::auth::{package}::{service}Authorized
+```
+
+`{package}` is the proto package as a Rust module path (`example::v1`), and
+`{service}` is the service's name. Each service then gets:
+
+```rust
+#[doc(hidden)]
+mod __foo_sealed {
+    pub trait Sealed {}
+    impl<S: crate::auth::example::v1::FooAuthorized> Sealed for ::auth::Authorized<S> {}
+}
+pub trait FooValidated: __foo_sealed::Sealed + Send + Sync + 'static { /* … */ }
+```
+
+The seal's module is private to the generated file, so no other code can
+implement `Sealed`. Any impl of `FooValidated` other than the wrapper's
+then fails to compile in the ordinary build:
+- for another type, `Sealed` isn't satisfied (E0277);
+- for the wrapper around another type, `Sealed` isn't satisfied either;
+- for the wrapper around a type that implements the bound, it conflicts
+  with the generic impl (E0119).
+
+The remaining gap is code placed inside the generated module itself:
+editing the generated file, or `include!`-ing it next to a bypass.
 
 Because validation runs inside the service, it covers every protocol
 connect-rust serves, and runs after any Tower layers around the router.

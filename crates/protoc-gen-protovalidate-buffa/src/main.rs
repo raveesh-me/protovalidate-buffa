@@ -66,6 +66,20 @@ fn parse_opts(parameter: &str) -> anyhow::Result<emit::Options> {
                 }
                 opts.validated_services = Some(path.to_string());
             }
+            "sealed_wrapper" if part.contains('=') => {
+                let seal = opts.sealed.get_or_insert_with(|| emit::Seal {
+                    wrapper: String::new(),
+                    bound: String::new(),
+                });
+                seal.wrapper = value.trim().to_string();
+            }
+            "sealed_bound" if part.contains('=') => {
+                let seal = opts.sealed.get_or_insert_with(|| emit::Seal {
+                    wrapper: String::new(),
+                    bound: String::new(),
+                });
+                seal.bound = value.trim().to_string();
+            }
             "proto_module" if part.contains('=') => {
                 opts.proto_module = value.trim().to_string();
             }
@@ -82,6 +96,18 @@ fn parse_opts(parameter: &str) -> anyhow::Result<emit::Options> {
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(seal) = &opts.sealed {
+        if seal.wrapper.is_empty() || seal.bound.is_empty() {
+            anyhow::bail!(
+                "sealed_wrapper and sealed_bound go together, e.g. sealed_wrapper=::auth::Authorized,sealed_bound=crate::auth::{{package}}::{{service}}Authorized"
+            );
+        }
+        if opts.validated_services.is_none() {
+            anyhow::bail!(
+                "sealed_wrapper and sealed_bound seal validated_services' traits; set validated_services too"
+            );
         }
     }
     Ok(opts)
